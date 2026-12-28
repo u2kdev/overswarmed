@@ -1,0 +1,35 @@
+# Конфигурация роя дронов.
+#
+# Железо:
+#   - Полётник: SpeedyBee F405 v3 + ArduPilot
+#   - GPS: u-blox M10 (UART, UBX)
+#   - Канал 1: SIYI MK32 (Android + QGC, ручной полёт / видео) — через SIYI Air Unit
+#   - Канал 2 (этот конфиг): SiK 915 МГц ↔ ПК (координатор роя)
+#
+# connection — строка MAVLink-подключения к дрону:
+#   tcp:IP:PORT          — TCP-клиент к дрону (СЕЙЧАС: симулятор = tcpin-сервер)
+#   udpin:0.0.0.0:PORT   — UDP-сервер, станция слушает (реальные SiK-модемы)
+#   udp:IP:PORT          — UDP ( legacy )
+#   COMx:BAUD            — прямое USB-подключение / SiK-модем в USB-порт ПК
+#
+# Для симулятора (simulator/fake_drone.py) используем tcp: — дрон поднимает
+# tcpin-сервер на своём порту, станция подключается как клиент.
+
+drones:
+  - name: drone1
+    sysid: 1
+    connection: "tcp:127.0.0.1:14551"
+
+  - name: drone2
+    sysid: 2
+    connection: "tcp:127.0.0.1:14552"
+
+  - name: drone3
+    sysid: 3
+    connection: "tcp:127.0.0.1:14553"
+
+# Параметры по умолчанию для массовых команд
+defaults:
+  takeoff_altitude_m: 10.0
+  formation: "wedge"
+  spacing_m: 3.0
