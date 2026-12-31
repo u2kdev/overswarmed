@@ -746,6 +746,17 @@ class SetupPage:
         finally:
             self._loading = False
 
+    def sync_provider(self, name: str):
+        """Синхронизирует провайдер тайлов, выбранный из меню «Карта»."""
+        self.draft.setdefault("station", {})["tile_provider"] = str(name)
+        idx = self.combo_provider.findText(str(name))
+        if idx >= 0:
+            self._loading = True
+            try:
+                self.combo_provider.setCurrentIndex(idx)
+            finally:
+                self._loading = False
+
     def _fill_base_combo(self, d: dict):
         combo = self.combo_base
         self._loading = True

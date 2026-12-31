@@ -13,6 +13,10 @@ _screenshot.py — рендер GUI в PNG для визуальной пров�
   06_flow              — «Поток», демо-граф
   07_estop_dialog      — диалог E-STOP
   08_confirm_dialog    — диалог подтверждения
+  09_settings_dialog   — «Настройки приложения»
+  10_help_dialog       — «Как пользоваться станцией»
+  11_map_add_point     — режим постановки точки на карте
+  12_logs_dialog       — «Журналы сессий» (сводка и экспорт событий)
 
 Запуск (симулятор приветствуется, но не обязателен):
     python simulator/fake_drone.py -n 3 &
@@ -184,6 +188,56 @@ try:
     dlg.deleteLater()
 except Exception as e:  # noqa: BLE001
     print("  диалог подтверждения не снят:", e, flush=True)
+
+# ---------- 09: настройки приложения ----------
+print("[09] Настройки приложения...", flush=True)
+try:
+    from gui.settings_dialog import AppSettingsDialog
+    dlg = AppSettingsDialog(win, win.app_settings)
+    dlg.show()
+    pump(300)
+    shot("09_settings_dialog", dlg)
+    dlg.close()
+    dlg.deleteLater()
+except Exception as e:  # noqa: BLE001
+    print("  диалог настроек не снят:", e, flush=True)
+
+# ---------- 10: справка «Как пользоваться» ----------
+print("[10] Справка...", flush=True)
+try:
+    from gui import help_dialog
+    dlg = help_dialog.make_quick_start(win)
+    dlg.show()
+    pump(300)
+    shot("10_help_dialog", dlg)
+    dlg.close()
+    dlg.deleteLater()
+except Exception as e:  # noqa: BLE001
+    print("  диалог справки не снят:", e, flush=True)
+
+# ---------- 11: постановка точки на карте ----------
+print("[11] Режим постановки точки...", flush=True)
+activate(0)
+try:
+    win.start_add_point()
+    pump(300)
+    shot("11_map_add_point")
+    win._cancel_pick()
+except Exception as e:  # noqa: BLE001
+    print("  режим точки не снят:", e, flush=True)
+
+# ---------- 12: журналы сессий ----------
+print("[12] Журналы сессий...", flush=True)
+try:
+    from gui.logs_dialog import LogsDialog
+    dlg = LogsDialog(win, ROOT / "logs")
+    dlg.show()
+    pump(300)
+    shot("12_logs_dialog", dlg)
+    dlg.close()
+    dlg.deleteLater()
+except Exception as e:  # noqa: BLE001
+    print("  диалог журналов не снят:", e, flush=True)
 
 win.close()
 print("\n=== Скриншоты сохранены в", SHOT_DIR, "===", flush=True)

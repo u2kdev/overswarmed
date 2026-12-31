@@ -81,6 +81,8 @@ def preflight_check(state: dict, purpose: str, safety_cfg: Optional[dict] = None
     if purpose == "arm":
         if armed:
             warn("дрон уже вооружён")
+        elif alt > 1.0:
+            warn("дрон в воздухе — команда Arm не требуется")
     elif purpose == "launch":
         pass
     elif purpose == "set_home":
@@ -97,8 +99,6 @@ def preflight_check(state: dict, purpose: str, safety_cfg: Optional[dict] = None
             pass  # для set_home важна высота, координаты задаём сами
         else:
             warn("HOME не задан (нет HOME_POSITION) — дрон может не вернуться по RTL")
-    elif purpose in ("arm", "takeoff", "launch") and not armed and alt > 1.0:
-        warn("дрон в воздухе — команда Arm не требуется")
 
     return out
 
@@ -306,7 +306,7 @@ class FailsafeSupervisor:
                         events.append(ev)
                 elif bat >= crit_pct + 2.0 or (not armed and alt <= 1.0):
                     self._batt_fired.discard(name)
-                if bat >= crit_pct + 2.0:
+                if bat >= warn_pct + 2.0:
                     self._batt_warned.discard(name)
 
             # --- потеря GPS ---

@@ -56,6 +56,7 @@ class SwarmManager:
         self._active_leader: Optional[str] = None
 
         self._connect_lock = threading.RLock()
+        self._leader_lock = threading.RLock()
         self._sup_stop = threading.Event()
         self._sup_thread: Optional[threading.Thread] = None
         self._backoff: dict[str, int] = {}
@@ -303,7 +304,7 @@ class SwarmManager:
 
     def _refresh_leader(self):
         new = self.leader_name()
-        with self._connect_lock:
+        with self._leader_lock:
             old = self._active_leader
             if new == old:
                 return

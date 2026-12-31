@@ -142,7 +142,7 @@ def normalize_config(raw: Optional[dict]) -> dict:
     sf = raw.get("safety") if isinstance(raw.get("safety"), dict) else {}
     for k, dv in DEFAULTS["safety"].items():
         v = sf.get(k, dv)
-        if k == "require_confirm":
+        if k in ("require_confirm", "geofence_enabled"):
             if isinstance(v, str):
                 cfg["safety"][k] = v.strip().lower() in ("1", "true", "yes", "да", "on")
             else:

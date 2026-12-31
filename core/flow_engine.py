@@ -1,11 +1,12 @@
 """
 flow_engine.py — модель и исполнитель визуальных потоков (стиль ComfyUI).
 
-Поток — направленный граф из узлов-источников (Флот, Локация) и узлов-
-действий (Взлёт, Полёт к точке, Поведение, Задержка, Посадка, RTL).
-Данные передаются по портам: «Дроны» (список имён) и «Точка» (lat, lon, alt).
-Узлы действий пробрасывают «Дроны» дальше, поэтому поток читается как
-конвейер: Флот → Взлёт → Полёт к точке → Поведение → Возврат.
+Поток — направленный граф из узлов-источников (Флот, Локация) и узлов
+действий (Взлёт, Полёт к точке, Поведение, Миссия (AUTO), Формат формации,
+Условие / ожидание, Задержка, Посадка, RTL). Данные передаются по портам:
+«Дроны» (список имён) и «Точка» (lat, lon, alt). Узлы действий пробрасывают
+«Дроны» дальше, поэтому поток читается как конвейер:
+Флот → Взлёт → Полёт к точке → Поведение → Возврат.
 
 FlowExecutor выполняет граф в топологическом порядке в фоновом потоке
 и шлёт события (log/progress/node) через callback. GUI только рисует граф.
@@ -18,12 +19,15 @@ import math
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Callable, Optional
 
 from core.behaviors import (
     Orbit, Scatter, Patrol, Column, Boids, Coverage, Perimeter, BehaviorRunner,
 )
 from core.mission import haversine_m, square_route, M_PER_DEG
+from core.mission import Mission, RouteRunner
+from core.swarm_controller import SwarmController
 
 # ---------- описание типов узлов ----------
 
@@ -35,6 +39,20 @@ BEHAVIOR_OPTIONS = {
     "boids": "Стаи (boids)",
     "coverage": "Покрытие территории",
     "perimeter": "Периметр (квадрат)",
+}
+
+FORMATION_OPTIONS = {
+    "wedge": "Клин",
+    "circle": "Круг",
+    "line": "Линия",
+    "column": "Колонна",
+    "grid": "Решётка",
+}
+
+CONDITION_OPTIONS = {
+    "altitude": "Высота ≥ значения, м",
+    "battery": "Заряд ≥ значения, %",
+    "time": "Пауза, с",
 }
 
 PORT_COLORS = {"drones": "#F4F4F6", "point": "#369EFF"}
@@ -76,6 +94,28 @@ FLOW_NODE_SPECS: dict[str, dict] = {
         "title": "Задержка", "category": "utility", "icon": "clock", "color": "#8A8A8D",
         "desc": "Пауза в выполнении потока.",
         "inputs": [], "outputs": [], "params": {"seconds": 3.0},
+    },
+    "mission": {
+        "title": "Миссия (AUTO)", "category": "action", "icon": "mission", "color": "#49C970",
+        "desc": "Загружает задание в полётники (HOME + точки дрона) и выполняет "
+                "в режиме AUTO. Файл — имя из missions/ (пусто — текущее задание "
+                "вкладки «Миссия»).",
+        "inputs": [("drones", "Дроны")], "outputs": [("drones", "Дроны")],
+        "params": {"mission": ""},
+    },
+    "formation": {
+        "title": "Формат формации", "category": "action", "icon": "fleet", "color": "#8B5CF6",
+        "desc": "Удержание строя (клин, круг, линия, колонна, решётка) заданное "
+                "время; шаг высоты эшелонирует ведомых.",
+        "inputs": [("drones", "Дроны")], "outputs": [("drones", "Дроны")],
+        "params": {"formation": "wedge", "spacing": 4.0, "alt": 10.0,
+                   "alt_step": 0.0, "duration": 10.0},
+    },
+    "wait": {
+        "title": "Условие / ожидание", "category": "utility", "icon": "clock", "color": "#E7AF36",
+        "desc": "Ждёт выполнения условия для дронов: высота, заряд или пауза.",
+        "inputs": [("drones", "Дроны")], "outputs": [("drones", "Дроны")],
+        "params": {"condition": "altitude", "value": 10.0, "timeout": 60.0},
     },
     "land": {
         "title": "Посадка", "category": "action", "icon": "land", "color": "#E7AF36",
@@ -243,17 +283,28 @@ class FlowExecutor:
 
     def __init__(self, swarm, graph: dict,
                  on_event: Optional[Callable[[str, dict], None]] = None,
-                 arrive_m: float = 2.5, arbiter=None):
+                 arrive_m: float = 2.5, arbiter=None,
+                 mission_provider: Optional[Callable[[], Mission]] = None,
+                 missions_dir=None,
+                 home_provider: Optional[Callable[[str], Optional[dict]]] = None):
         self.swarm = swarm
         self.graph = _norm_graph(graph)
         self.on_event = on_event
         self.arrive_m = arrive_m
         self.arbiter = arbiter if arbiter is not None else getattr(swarm, "arbiter", None)
+        # «Миссия (AUTO)»: пустое имя файла → задание из mission_provider
+        # (вкладка «Миссия»), иначе missions_dir/<имя>.json
+        self.mission_provider = mission_provider
+        self.missions_dir = Path(missions_dir) if missions_dir is not None else (
+            Path(__file__).resolve().parent.parent / "missions")
+        self.home_provider = home_provider
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._behavior_runner: Optional[BehaviorRunner] = None
+        self._formation_ctrl: Optional[SwarmController] = None
+        self._mission_runner: Optional[RouteRunner] = None
         self._state = {"status": "idle", "node_id": None, "text": "Готово к запуску",
                        "done": 0, "total": len(self.graph["nodes"])}
 
@@ -298,8 +349,9 @@ class FlowExecutor:
         return False
 
     def _released_by_arbiter(self) -> bool:
-        return (self.arbiter is not None and not self.arbiter.is_owner(self)
-                and not self._stop.is_set())
+        # Владелец арбитра потерян (failsafe / E-STOP / другой сценарий):
+        # даже если арбитр вызвал stop(), поток не шлёт LOITER.
+        return self.arbiter is not None and not self.arbiter.is_owner(self)
 
     # --- служебное ---
 
@@ -437,6 +489,21 @@ class FlowExecutor:
             self._pause(sec)
             return {}
 
+        if ntype == "wait":
+            names = self._input(node, "drones", outputs)
+            links_all = self._connected_links()
+            if names is None:
+                names = list(links_all.keys())
+                self._log(f"{spec['title']}: вход «Дроны» не подключён — "
+                          "используется весь флот", "warn")
+            names = [n for n in names if n in links_all]
+            links = {n: links_all[n] for n in names}
+            if not links:
+                self._log(f"{spec['title']}: нет подключённых дронов — пропуск", "warn")
+                return {"drones": []}
+            self._run_wait(p, names, links)
+            return {"drones": names}
+
         # --- узлы действий ---
         links_all = self._connected_links()
         names = self._input(node, "drones", outputs)
@@ -451,17 +518,18 @@ class FlowExecutor:
 
         if ntype == "takeoff":
             alt = float(p.get("alt", 10.0))
-            for n, link in links.items():
-                link.set_mode("GUIDED")
-                if not link.state.armed:
-                    link.arm()
-                link.takeoff(alt)
-            self._log(f"Взлёт на {alt:.0f} м: {', '.join(names)}", "info")
-            ok = self._wait_until(
-                lambda: all(links[n].state.altitude_m >= alt - 0.6 for n in names),
-                timeout=max(15.0, alt / 1.5 + 10.0))
-            if not ok and not self._cancelled():
-                self._log("Не все дроны набрали высоту (таймаут)", "warn")
+            self._ensure_airborne(links, alt)
+            if not self._cancelled():
+                self._log(f"Взлёт на {alt:.0f} м: {', '.join(names)}", "info")
+            return {"drones": names}
+
+        if ntype == "formation":
+            self._run_formation(p, names, links)
+            return {"drones": names}
+
+        if ntype == "mission":
+            mission = self._resolve_flow_mission(p)
+            self._run_flow_mission(mission, names)
             return {"drones": names}
 
         if ntype == "goto":
@@ -507,6 +575,143 @@ class FlowExecutor:
 
         raise FlowError(f"Узел «{spec['title']}» не поддерживается")
 
+    def _ensure_airborne(self, links: dict, alt: float, label: str = "") -> bool:
+        """GUIDED → ARM → takeoff для дронов на земле; летящие не трогаем."""
+        to_fly: dict = {}
+        for n, link in links.items():
+            if self._cancelled():
+                return False
+            st = link.state
+            if st.connected and st.armed and float(st.altitude_m or 0.0) > 1.0:
+                continue
+            link.set_mode("GUIDED")
+            if not st.armed:
+                link.arm()
+            link.takeoff(alt)
+            to_fly[n] = link
+        if not to_fly:
+            return True
+        ok = self._wait_until(
+            lambda: all((not l.state.armed) or l.state.altitude_m >= alt - 0.6
+                        for l in to_fly.values()),
+            timeout=max(15.0, alt / 1.5 + 10.0))
+        if not ok and not self._cancelled():
+            self._log("Не все дроны набрали высоту (таймаут)", "warn")
+        return ok
+
+    def _run_wait(self, p: dict, names: list[str], links: dict):
+        """Узел «Условие / ожидание»: высота, заряд или пауза."""
+        cond = str(p.get("condition", "altitude"))
+        value = float(p.get("value", 10.0))
+        timeout = max(1.0, float(p.get("timeout", 60.0)))
+        if cond == "time":
+            self._log(f"Ожидание {value:g} с: {', '.join(names)}", "info")
+            self._pause(value)
+            return
+        if cond == "altitude":
+            label = f"высота ≥ {value:.0f} м"
+            check = lambda: all(links[n].state.altitude_m >= value for n in names)
+        elif cond == "battery":
+            label = f"заряд ≥ {value:.0f} %"
+            check = lambda: all(
+                (links[n].state.battery_remaining < 0)
+                or links[n].state.battery_remaining >= value for n in names)
+        else:
+            raise FlowError(f"неизвестное условие ожидания: {cond}")
+        self._log(f"Ожидание условия «{label}» (таймаут {timeout:.0f} с): "
+                  f"{', '.join(names)}", "info")
+        ok = self._wait_until(check, timeout=timeout)
+        if self._cancelled():
+            return
+        if ok:
+            self._log(f"Условие выполнено: {label}", "ok")
+        else:
+            self._log(f"Условие не выполнено за {timeout:.0f} с: {label}", "warn")
+
+    def _run_formation(self, p: dict, names: list[str], links: dict):
+        """Узел «Формат формации»: удержание строя на подмножестве дронов."""
+        formation = str(p.get("formation", "wedge"))
+        spacing = max(1.0, float(p.get("spacing", 4.0)))
+        alt = float(p.get("alt", 10.0))
+        alt_step = float(p.get("alt_step", 0.0))
+        duration = max(1.0, float(p.get("duration", 10.0)))
+        self._ensure_airborne(links, alt)
+        if self._cancelled():
+            return
+        ctrl = SwarmController(
+            self.swarm, names[0], formation=formation, spacing_m=spacing,
+            cruise_alt=alt, alt_step_m=alt_step, arbiter=None, drone_names=names)
+        self._formation_ctrl = ctrl
+        ctrl.start()
+        label = FORMATION_OPTIONS.get(formation, formation)
+        self._log(f"Формация «{label}» (шаг {spacing:.0f} м"
+                  f"{', эшелон ' + format(alt_step, 'g') + ' м' if alt_step else ''}) "
+                  f"на {duration:.0f} с: {', '.join(names)}", "info")
+        self._pause(duration)
+        ctrl.stop(timeout=2.0)
+        self._formation_ctrl = None
+        if not self._cancelled():
+            self._log(f"Формация «{label}» остановлена", "info")
+
+    def _resolve_flow_mission(self, p: dict) -> Mission:
+        name = str(p.get("mission", "") or "").strip()
+        if name:
+            cands = []
+            raw = Path(name)
+            if raw.is_absolute():
+                cands.append(raw)
+            else:
+                if not name.lower().endswith(".json"):
+                    name_json = name + ".json"
+                else:
+                    name_json = name
+                cands += [self.missions_dir / name, self.missions_dir / name_json,
+                          self.missions_dir / "missions" / name_json]
+            for c in cands:
+                if c.is_file():
+                    try:
+                        return Mission.load(c)
+                    except Exception as e:  # noqa: BLE001
+                        raise FlowError(f"не удалось прочитать задание «{c.name}»: {e}")
+            raise FlowError(f"файл задания «{name}» не найден в missions/")
+        if self.mission_provider is not None:
+            try:
+                m = self.mission_provider()
+            except Exception:  # noqa: BLE001
+                m = None
+            if m is not None and getattr(m, "waypoints", None):
+                return Mission.from_dict(m.to_dict())
+            raise FlowError("задание пустое — добавьте точки на вкладке «Миссия» "
+                            "или укажите файл в узле «Миссия (AUTO)»")
+        raise FlowError("не выбрано задание: укажите файл или откройте вкладку «Миссия»")
+
+    def _run_flow_mission(self, mission: Mission, names: list[str]):
+        """Узел «Миссия (AUTO)»: загрузка в полётники и выполнение внутри потока."""
+        runner = RouteRunner(
+            self.swarm, mission, on_event=self._on_flow_mission_event,
+            execution="auto", arbiter=None, home_provider=self.home_provider,
+            drone_filter=names)
+        self._mission_runner = runner
+        try:
+            runner.start()
+            while runner.running and not self._cancelled():
+                time.sleep(0.05)
+            if self._cancelled():
+                runner.stop()
+                runner.wait(timeout=3.0)
+                return
+        finally:
+            self._mission_runner = None
+        st = runner.progress
+        if st.get("status") != "done":
+            raise FlowError(f"задание «{mission.name}»: "
+                            f"{st.get('text') or st.get('status')}")
+        self._log(f"Миссия «{mission.name}» выполнена в AUTO", "ok")
+
+    def _on_flow_mission_event(self, kind: str, payload: dict):
+        if kind == "log":
+            self._log(str(payload.get("text", "")), str(payload.get("level", "info")))
+
     def _run_behavior(self, p: dict, names: list[str], links: dict):
         bname = str(p.get("behavior", "orbit"))
         duration = max(1.0, float(p.get("duration", 8.0)))
@@ -542,8 +747,10 @@ class FlowExecutor:
             raise FlowError(f"неизвестное поведение: {bname}")
 
         label = BEHAVIOR_OPTIONS.get(bname, bname)
-        # арбитром владеет сам поток (kind="flow"), поведение — его часть
-        runner = BehaviorRunner(self.swarm, beh, cruise_alt=alt, arbiter=None)
+        # арбитром владеет сам поток (kind="flow"), поведение — его часть;
+        # поведение ограничено дронами, пришедшими по входу «Дроны»
+        runner = BehaviorRunner(self.swarm, beh, cruise_alt=alt, arbiter=None,
+                                drone_names=names)
         self._behavior_runner = runner
         runner.start()
         self._log(f"Поведение «{label}» запущено на {duration:.0f} с", "info")

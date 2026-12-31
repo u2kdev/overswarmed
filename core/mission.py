@@ -32,7 +32,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import Callable, Iterable, Optional, Union
 
 M_PER_DEG = 111_320.0
 
@@ -90,12 +90,14 @@ class Waypoint:
     drones: list[str] = field(default_factory=list)   # [] = весь флот
     name: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    priority: float = 1.0       # 1..10, учитывается «Распределить по дронам»
 
     def to_dict(self) -> dict:
         return {
             "id": self.id, "name": self.name, "type": self.type,
             "lat": self.lat, "lon": self.lon, "alt": self.alt,
             "param": self.param, "drones": list(self.drones),
+            "priority": self.priority,
         }
 
     @classmethod
@@ -112,6 +114,7 @@ class Waypoint:
             drones=[str(x) for x in d.get("drones", [])],
             name=str(d.get("name", "")) or WAYPOINT_TYPES[t]["label"],
             id=str(d.get("id") or uuid.uuid4().hex[:8]),
+            priority=max(1.0, float(d.get("priority", 1.0) or 1.0)),
         )
 
     @property
@@ -141,7 +144,8 @@ class Mission:
 
     def add(self, lat: float, lon: float, alt: float = 10.0, type: str = "WAYPOINT",
             name: Optional[str] = None, param: float = 0.0,
-            drones: Optional[list[str]] = None, index: Optional[int] = None) -> Waypoint:
+            drones: Optional[list[str]] = None, index: Optional[int] = None,
+            priority: float = 1.0) -> Waypoint:
         t = type.upper()
         if t not in WAYPOINT_TYPES:
             t = "WAYPOINT"
@@ -149,7 +153,8 @@ class Mission:
             prefix = {"WAYPOINT": "Точка", "LOITER": "Зависание"}.get(t)
             name = self._auto_name(prefix) if prefix else WAYPOINT_TYPES[t]["label"]
         wp = Waypoint(type=t, lat=float(lat), lon=float(lon), alt=float(alt),
-                      param=float(param), drones=list(drones or []), name=name)
+                      param=float(param), drones=list(drones or []), name=name,
+                      priority=max(1.0, float(priority or 1.0)))
         if index is None or not (0 <= index <= len(self.waypoints)):
             self.waypoints.append(wp)
         else:
@@ -283,24 +288,34 @@ class Mission:
 
 # ---------- исполнитель ----------
 
+_UNSET = object()   # «не передано» → арбитр берётся из swarm; None → без арбитра
+
+
 class RouteRunner:
     """Выполняет Mission в фоновом потоке (GUIDED с ПК или AUTO в полётнике)."""
 
     def __init__(self, swarm, mission: Mission,
                  on_event: Optional[Callable[[str, dict], None]] = None,
                  arrive_m: float = 2.5, default_timeout: float = 30.0,
-                 execution: str = "guided", arbiter=None,
+                 execution: str = "guided", arbiter=_UNSET,
                  home_provider: Optional[Callable[[str], Optional[dict]]] = None,
-                 default_takeoff_alt: float = 10.0):
+                 default_takeoff_alt: float = 10.0,
+                 drone_filter: Optional[Iterable[str]] = None):
         self.swarm = swarm
         self.mission = mission
         self.on_event = on_event
         self.arrive_m = float(arrive_m)
         self.default_timeout = float(default_timeout)
         self.execution = "auto" if str(execution).lower() == "auto" else "guided"
-        self.arbiter = arbiter if arbiter is not None else getattr(swarm, "arbiter", None)
+        # arbiter=None — сценарий выполняется внутри потока (FlowExecutor),
+        # который сам владеет арбитром; иначе — берём арбитр из swarm.
+        self.arbiter = (getattr(swarm, "arbiter", None) if arbiter is _UNSET
+                        else arbiter)
         self.home_provider = home_provider
         self.default_takeoff_alt = float(default_takeoff_alt)
+        # Ограничение подмножеством дронов (узел «Миссия (AUTO)» потока):
+        # None = все подключённые.
+        self.drone_filter = (list(drone_filter) if drone_filter is not None else None)
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -374,11 +389,20 @@ class RouteRunner:
         return False
 
     def _released_by_arbiter(self) -> bool:
-        return self.arbiter is not None and not self.arbiter.is_owner(self) \
-            and not self._stop.is_set()
+        # Владелец арбитра потерян (failsafe / E-STOP / другой сценарий):
+        # даже если арбитр вызвал stop(), раннер не шлёт LOITER — действие
+        # уже задаёт тот, кто отменил сценарий (RTL / LAND / новый сценарий).
+        return self.arbiter is not None and not self.arbiter.is_owner(self)
+
+    def _connected_links(self) -> dict:
+        links = {l.name: l for l in self.swarm.connected_drones()}
+        if self.drone_filter is not None:
+            allowed = set(self.drone_filter)
+            links = {n: l for n, l in links.items() if n in allowed}
+        return links
 
     def _targets(self, wp: Waypoint) -> tuple[list[str], dict]:
-        connected = {l.name: l for l in self.swarm.connected_drones()}
+        connected = self._connected_links()
         wanted = wp.drones if wp.drones else list(connected.keys())
         names = [n for n in wanted if n in connected]
         return names, {n: connected[n] for n in names}
@@ -416,7 +440,7 @@ class RouteRunner:
                 pass
 
     def _hold_all(self):
-        self._hold(self.swarm.connected_drones())
+        self._hold(self._connected_links().values())
 
     # --- авто-взлёт ---
 
@@ -601,7 +625,7 @@ class RouteRunner:
     def _run_auto(self, total: int):
         from . import mav_mission as mm
 
-        connected = {l.name: l for l in self.swarm.connected_drones()}
+        connected = self._connected_links()
         if not connected:
             self._set_progress(0, total, None, "error", "Нет подключённых дронов")
             self._log("Нет подключённых дронов — задание не запущено", "error")

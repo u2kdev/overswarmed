@@ -1,8 +1,0 @@
-{"t": 1798479445.435, "kind": "session_start", "text": "Запись начата: D:\\DRONE PROJECT\\logs\\session_20261228_223725"}
-{"t": 1798479445.441, "kind": "station_start", "text": "Станция запущена"}
-{"t": 1798479445.553, "kind": "connected", "text": "drone1"}
-{"t": 1798479445.553, "kind": "connected", "text": "drone3"}
-{"t": 1798479445.553, "kind": "connected", "text": "drone2"}
-{"t": 1798479457.54, "kind": "scenario_start", "text": "behavior"}
-{"t": 1798479457.54, "kind": "behavior_start", "text": "Орбита"}
-{"t": 1798479459.546, "kind": "behavior_stop", "text": "оператор"}

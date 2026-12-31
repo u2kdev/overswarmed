@@ -35,6 +35,7 @@ from PySide6.QtGui import QPainter, QColor, QPen, QPainterPath
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QScrollArea, QFrame,
     QGraphicsView, QGraphicsScene, QProgressBar, QTextEdit, QFileDialog, QSizePolicy,
+    QLineEdit,
 )
 
 from gui import theme as T
@@ -46,9 +47,9 @@ from gui.widgets import (
     SelectChip, FlowLayout,
 )
 from core.flow_engine import (
-    FLOW_NODE_SPECS, BEHAVIOR_OPTIONS, PORT_COLORS,
-    create_graph, add_node, get_node, remove_node, add_edge, would_cycle,
-    topo_order, demo_graph, FlowExecutor, FlowError,
+    FLOW_NODE_SPECS, BEHAVIOR_OPTIONS, FORMATION_OPTIONS, CONDITION_OPTIONS,
+    PORT_COLORS, create_graph, add_node, get_node, remove_node, add_edge,
+    would_cycle, topo_order, demo_graph, FlowExecutor, FlowError,
 )
 
 FLOWS_DIR = ROOT / "missions" / "flows"
@@ -67,6 +68,9 @@ PARAM_LABELS = {
     "timeout": "Таймаут, с", "seconds": "Секунды",
     "duration": "Длительность, с", "radius": "Радиус, м",
     "behavior": "Поведение", "drones": "Дроны",
+    "formation": "Формация", "spacing": "Дистанция, м",
+    "alt_step": "Шаг высоты, м", "mission": "Файл задания",
+    "condition": "Условие", "value": "Значение",
 }
 
 # param -> (lo, hi, step, decimals, suffix)
@@ -78,6 +82,9 @@ PARAM_SPECS = {
     "seconds": (0.5, 3600.0, 1.0, 1, " с"),
     "duration": (1.0, 3600.0, 1.0, 0, " с"),
     "radius": (1.0, 500.0, 1.0, 0, " м"),
+    "spacing": (1.0, 50.0, 0.5, 1, " м"),
+    "alt_step": (0.0, 20.0, 0.5, 1, " м"),
+    "value": (0.0, 500.0, 1.0, 0, ""),
 }
 
 _CATEGORY_TITLES = (("source", "Источники"), ("action", "Действия"),
@@ -248,7 +255,7 @@ class FlowCanvas(QGraphicsView):
                     dx = max(40.0, abs(self._link_pos.x() - p0.x()) * 0.5)
                     path.cubicTo(p0.x() + dx, p0.y(),
                                  self._link_pos.x() - dx, self._link_pos.y(),
-                                 self._link_pos)
+                                 self._link_pos.x(), self._link_pos.y())
                     painter.setPen(QPen(QColor(T.ACCENT), 1.8, Qt.DashLine))
                     painter.setBrush(Qt.NoBrush)
                     painter.drawPath(path)
@@ -277,7 +284,7 @@ class FlowCanvas(QGraphicsView):
         width = 1.8 if hot else 1.5
         path = QPainterPath(p0)
         dx = max(46.0, abs(p1.x() - p0.x()) * 0.45)
-        path.cubicTo(p0.x() + dx, p0.y(), p1.x() - dx, p1.y(), p1)
+        path.cubicTo(p0.x() + dx, p0.y(), p1.x() - dx, p1.y(), p1.x(), p1.y())
         painter.setPen(QPen(col, width, Qt.SolidLine, Qt.RoundCap))
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(path)
@@ -901,6 +908,34 @@ class FlowPage:
                         lambda _i, n=node, p=pname:
                         self._on_param_change(n, p, combo.currentData()))
                     widget: QWidget = combo
+                elif pname == "formation":
+                    combo = make_combo([(k, v) for k, v in FORMATION_OPTIONS.items()])
+                    idx = combo.findData(str(pval))
+                    combo.setCurrentIndex(max(0, idx))
+                    combo.currentIndexChanged.connect(
+                        lambda _i, n=node, p=pname:
+                        self._on_param_change(n, p, combo.currentData()))
+                    widget = combo
+                elif pname == "condition":
+                    combo = make_combo([(k, v) for k, v in CONDITION_OPTIONS.items()])
+                    idx = combo.findData(str(pval))
+                    combo.setCurrentIndex(max(0, idx))
+                    combo.currentIndexChanged.connect(
+                        lambda _i, n=node, p=pname:
+                        self._on_param_change(n, p, combo.currentData()))
+                    widget = combo
+                elif pname == "mission" or isinstance(pval, str):
+                    edit = QLineEdit("" if pval is None else str(pval))
+                    if pname == "mission":
+                        edit.setPlaceholderText("пусто — текущее задание вкладки «Миссия»")
+                        edit.setToolTip("Имя файла из missions/ (например square.json) "
+                                        "или пусто — задание с вкладки «Миссия»")
+                    else:
+                        edit.setText(str(pval))
+                    edit.editingFinished.connect(
+                        lambda e=edit, n=node, p=pname:
+                        self._on_param_change(n, p, e.text().strip()))
+                    widget = edit
                 elif pname == "drones":
                     widget = self._build_fleet_chips(node)
                 else:
@@ -1119,7 +1154,10 @@ class FlowPage:
         executor = FlowExecutor(
             win.swarm, self.graph,
             on_event=lambda kind, payload: win.post_event("flow:" + kind, payload),
-            arbiter=win.arbiter)
+            arbiter=win.arbiter,
+            mission_provider=lambda: win.mission_page.mission,
+            missions_dir=ROOT / "missions",
+            home_provider=win.mission_page.home_for_drone)
         self.executor = executor
         self.canvas.locked = True
         executor.start()

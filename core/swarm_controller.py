@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import time
 import threading
-from typing import Optional
+from typing import Iterable, Optional
 
 from formations import apply_formation
 
@@ -38,19 +38,24 @@ def _to_geodetic(e: float, n: float, ref_lat: float, ref_lon: float):
     return lat, lon
 
 
+_UNSET = object()   # «не передано» → арбитр берётся из swarm; None → без арбитра
+
+
 class SwarmController:
     """Удержание формации + следование за лидером + избегание столкновений.
 
     Если у роя есть арбитр автоматизации (или он передан явно), контроллер
     становится активным сценарием kind="behavior" и прекращает слать goto,
     как только арбитр отменил его (failsafe, E-STOP, миссия, поток).
+    arbiter=None — контроллер выполняется внутри потока (FlowExecutor),
+    который сам владеет арбитром.
     """
 
     def __init__(self, swarm, leader_name: str,
                  formation: str = "wedge", spacing_m: float = 3.0,
                  cruise_alt: float = 10.0, control_hz: float = 2.0,
                  min_separation_m: float = 2.0, alt_step_m: float = 0.0,
-                 arbiter=None):
+                 arbiter=_UNSET, drone_names: Optional[Iterable[str]] = None):
         self.swarm = swarm
         self.leader_name = leader_name
         self._preferred_leader = leader_name
@@ -60,7 +65,10 @@ class SwarmController:
         self.control_hz = control_hz
         self.min_separation_m = min_separation_m
         self.alt_step_m = float(alt_step_m or 0.0)
-        self.arbiter = arbiter if arbiter is not None else getattr(swarm, "arbiter", None)
+        self.arbiter = (getattr(swarm, "arbiter", None) if arbiter is _UNSET
+                        else arbiter)
+        # Подмножество дронов (узел «Формат формации» потока); None = весь флот.
+        self.drone_names = list(drone_names) if drone_names is not None else None
 
         self._running = False
         self._claimed = False
@@ -111,7 +119,10 @@ class SwarmController:
                 pass
         self._claimed = False
         if hold:
+            allowed = set(self.drone_names) if self.drone_names is not None else None
             for link in self.swarm.connected_drones():
+                if allowed is not None and link.name not in allowed:
+                    continue
                 try:
                     link.set_mode("LOITER")
                 except Exception:  # noqa: BLE001
@@ -163,9 +174,11 @@ class SwarmController:
 
         При возвращении штатного лидера (по роли) управление возвращается ему.
         """
+        allowed = set(self.drone_names) if self.drone_names is not None else None
         preferred = self._preferred_leader
         leader = self.swarm.get(preferred)
-        if leader is not None and leader.state.connected:
+        if (leader is not None and leader.state.connected
+                and (allowed is None or preferred in allowed)):
             return preferred
         cand = None
         getter = getattr(self.swarm, "leader_name", None)
@@ -174,12 +187,12 @@ class SwarmController:
                 cand = getter()
             except Exception:  # noqa: BLE001
                 cand = None
-        if cand and cand != preferred:
+        if cand and cand != preferred and (allowed is None or cand in allowed):
             link = self.swarm.get(cand)
             if link is not None and link.state.connected:
                 return cand
         for link in self.swarm.connected_drones():
-            if link.name != preferred:
+            if link.name != preferred and (allowed is None or link.name in allowed):
                 return link.name
         return None
 
@@ -203,8 +216,10 @@ class SwarmController:
         if ls["gps_fix_type"] < 3:
             return  # у лидера нет GPS-fix — не откуда строить формацию
 
+        allowed = set(self.drone_names) if self.drone_names is not None else None
         followers = [l for l in self.swarm.connected_drones()
-                     if l.name != self.leader_name]
+                     if l.name != self.leader_name
+                     and (allowed is None or l.name in allowed)]
         if not followers:
             return
 

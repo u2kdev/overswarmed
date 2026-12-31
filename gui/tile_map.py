@@ -8,7 +8,9 @@ tile_map.py — карта со спутниковой подложкой (XYZ-�
   - HOME, масштабная линейка, координаты курсора, легенда, атрибуция.
 
 Взаимодействие: колесо — зум к курсору, перетаскивание — панорама,
-клик по дрону/пину — выбор, клик по пустому месту — сигнал mapClicked.
+клик по дрону/пину — выбор, клик по пустому месту — сигнал mapClicked,
+правая кнопка — контекстное меню (сигнал contextRequested), кнопка
+«Поставить точку» — сигнал addPointRequested (режим выбора места).
 
 Провайдеры подложки:
   - Esri World Imagery (спутник, бесплатно, без ключа) — по умолчанию;
@@ -32,6 +34,7 @@ from PySide6.QtNetwork import (
 
 from gui import theme as T
 from gui import icons
+from gui.widgets import make_button
 from core.mission import WAYPOINT_TYPES
 
 TILE = 256
@@ -102,6 +105,8 @@ class TileMapWidget(QWidget):
     droneClicked = Signal(str)
     mouseMoved = Signal(float, float)
     pickCancelled = Signal()
+    addPointRequested = Signal()
+    contextRequested = Signal(object, float, float)  # (global QPoint, lat, lon)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -149,6 +154,12 @@ class TileMapWidget(QWidget):
         self.home_label = "HOME"
         self.show_bases = True
 
+        # отображение (настраивается в «Настройках приложения»)
+        self.show_legend = True
+        self.show_hints = True
+        self.auto_fit = True
+        self.hint_mode = "default"   # "default" | "mission"
+
         self._nam = QNetworkAccessManager(self)
         self._nam.finished.connect(self._on_tile_finished)
 
@@ -188,6 +199,13 @@ class TileMapWidget(QWidget):
         self.btn_trails.setChecked(self._show_trails)
         self.btn_trails.clicked.connect(self._toggle_overlays)
 
+        # явная подписанная кнопка — чтобы было понятно, как поставить метку
+        self.btn_add_point = make_button(
+            "Поставить точку", icon="pin", kind="primary", parent=self,
+            tooltip="Поставить точку на карте (Ctrl+M): кликните по нужному месту, Esc — отмена")
+        self.btn_add_point.setFocusPolicy(Qt.NoFocus)
+        self.btn_add_point.clicked.connect(self.addPointRequested.emit)
+
     def _toggle_overlays(self, checked: bool):
         self._show_trails = checked
         self.update()
@@ -199,7 +217,40 @@ class TileMapWidget(QWidget):
             b.move(x, y)
             b.raise_()
             y += 35
+        self.btn_add_point.move(12, 12)
+        self.btn_add_point.raise_()
         super().resizeEvent(event)
+
+    # ---------- отображение (настройки приложения) ----------
+
+    def set_show_legend(self, on: bool):
+        self.show_legend = bool(on)
+        self.update()
+
+    def set_show_hints(self, on: bool):
+        self.show_hints = bool(on)
+        self.update()
+
+    def set_auto_fit(self, on: bool):
+        self.auto_fit = bool(on)
+
+    def set_show_trails(self, on: bool):
+        self._show_trails = bool(on)
+        self.btn_trails.setChecked(self._show_trails)
+        self.update()
+
+    def is_show_trails(self) -> bool:
+        return bool(self._show_trails)
+
+    def set_hint_mode(self, mode: str):
+        self.hint_mode = "mission" if mode == "mission" else "default"
+        self.setCursor(self._idle_cursor())
+        self.update()
+
+    def _idle_cursor(self):
+        if self.pick_mode or self.hint_mode == "mission":
+            return Qt.CrossCursor
+        return Qt.OpenHandCursor
 
     def set_base_pins(self, pins: dict):
         """pins: {name: (lat, lon, label)} — базовые локации (станция, дроны)."""
@@ -233,7 +284,7 @@ class TileMapWidget(QWidget):
         if leader_name is not None:
             self.leader_name = leader_name
         # авто-подгонка масштаба при первом появлении дронов
-        if not self._auto_fitted and any(
+        if self.auto_fit and not self._auto_fitted and any(
                 s.get("gps_fix_type", 0) >= 3 for s in drones.values()):
             self.fit_to_drones()
             self._auto_fitted = True
@@ -267,7 +318,7 @@ class TileMapWidget(QWidget):
         if hint:
             self.pick_hint = hint
         self.pick_mode = enabled
-        self.setCursor(Qt.CrossCursor if enabled else Qt.OpenHandCursor)
+        self.setCursor(Qt.CrossCursor if enabled else self._idle_cursor())
         self.update()
 
     def fly_to(self, lat: float, lon: float, zoom: Optional[int] = None):
@@ -474,8 +525,10 @@ class TileMapWidget(QWidget):
         if self._show_trails:
             self._draw_waypoints(p)
         self._draw_scale_bar(p)
-        self._draw_legend(p)
+        if self.show_legend:
+            self._draw_legend(p)
         self._draw_attribution(p)
+        self._draw_map_hints(p)
         self._draw_pick_hint(p)
 
         # рамка карты
@@ -760,7 +813,9 @@ class TileMapWidget(QWidget):
         else:
             la, lo = self.center_lat, self.center_lon
         coord_txt = f"{_fmt_latlon(la, lo)}   ·   z{self.zoom}"
-        cw = _chip(p, 12, self.height() - 50, coord_txt, T.mono_font(9, 500),
+        cfont = T.mono_font(9, 500)
+        chip_h = QFontMetrics(cfont).height() + 8
+        cw = _chip(p, 12, self.height() - 44 - chip_h, coord_txt, cfont,
                    QColor(T.TEXT_2), QColor(24, 24, 27, 220), 8, 4, 6,
                    QColor(T.BORDER))
 
@@ -830,6 +885,21 @@ class TileMapWidget(QWidget):
         p.setPen(QColor(T.TEXT_3))
         p.drawText(rect, Qt.AlignCenter, txt)
 
+    def _draw_map_hints(self, p: QPainter):
+        """Короткая подсказка по управлению картой (можно выключить в настройках)."""
+        if not self.show_hints or self.pick_mode:
+            return
+        if self.hint_mode == "mission":
+            text = "Клик по карте — новая точка  ·  ПКМ — меню  ·  колесо — масштаб"
+        else:
+            text = "Точка — кнопка слева или ПКМ по карте  ·  колесо — масштаб"
+        font = T.ui_font(9, 500)
+        fm = QFontMetrics(font)
+        max_w = max(80, self.width() - 24)
+        text = fm.elidedText(text, Qt.ElideRight, max_w - 16)
+        _chip(p, 12, 48, text, font, QColor(T.TEXT_2),
+              QColor(24, 24, 27, 215), 8, 4, 6, QColor(T.BORDER))
+
     def _draw_pick_hint(self, p: QPainter):
         if not self.pick_mode:
             return
@@ -839,14 +909,16 @@ class TileMapWidget(QWidget):
         p.drawRect(r)
         font = T.ui_font(10, 600)
         fm = QFontMetrics(font)
-        tw = fm.horizontalAdvance(self.pick_hint) + 22
-        rect = QRectF((self.width() - tw) / 2, 14, tw, 28)
+        max_w = max(140, self.width() - 24)
+        text = fm.elidedText(self.pick_hint, Qt.ElideRight, max_w - 22)
+        tw = min(max_w, fm.horizontalAdvance(text) + 22)
+        rect = QRectF((self.width() - tw) / 2, 50, tw, 28)
         p.setPen(QPen(QColor(T.ACCENT), 1))
         p.setBrush(QColor(24, 24, 27, 240))
         p.drawRoundedRect(rect, 6, 6)
         p.setPen(QColor(T.TEXT_1))
         p.setFont(font)
-        p.drawText(rect, Qt.AlignCenter, self.pick_hint)
+        p.drawText(rect, Qt.AlignCenter, text)
         if self._mouse_pos is not None:
             m = self._mouse_pos
             p.setPen(QPen(QColor(T.ACCENT), 1.2))
@@ -917,7 +989,7 @@ class TileMapWidget(QWidget):
         self._press_pos = None
         self._last_pos = None
         self._dragging = False
-        self.setCursor(Qt.CrossCursor if self.pick_mode else Qt.OpenHandCursor)
+        self.setCursor(Qt.CrossCursor if self.pick_mode else self._idle_cursor())
         if was_drag or event.button() != Qt.LeftButton:
             return
         # клик без перетаскивания
@@ -931,6 +1003,13 @@ class TileMapWidget(QWidget):
             return
         la, lo = self.screen_to_latlon(pos.x(), pos.y())
         self.mapClicked.emit(la, lo)
+
+    def contextMenuEvent(self, event):
+        """Правая кнопка мыши: меню карты строит главное окно."""
+        pos = event.pos()
+        la, lo = self.screen_to_latlon(pos.x(), pos.y())
+        self.contextRequested.emit(event.globalPos(), la, lo)
+        event.accept()
 
     def leaveEvent(self, event):
         self._mouse_pos = None

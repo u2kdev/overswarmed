@@ -31,12 +31,17 @@ if str(ROOT) not in sys.path:
 from PySide6.QtCore import Qt, QTimer, QObject, Signal, QEvent
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget, QLabel, QFrame,
+    QMenu, QApplication, QDialog,
 )
 
 from gui import theme as T
 from gui import icons
 from gui import dialogs
 from gui import async_ops
+from gui import help_dialog
+from gui import logs_dialog
+from gui.app_menu import build_menu_bar
+from gui.settings_dialog import AppSettingsDialog
 from gui.panels import Background, Panel, Bar
 from gui.widgets import make_button, SegmentedTabs, StatusPill, ToastStack
 from gui.tile_map import TileMapWidget
@@ -50,10 +55,15 @@ from core.swarm_manager import SwarmManager
 from core.failsafe import FailsafeSupervisor
 from core.blackbox import TelemetryLogger
 from core.config_store import (
-    load_config, normalize_config, validate_config, ConfigError,
+    load_config, save_config, normalize_config, validate_config, ConfigError,
     TILE_PROVIDERS, DEFAULT_CONFIG_PATH,
 )
+from core.app_settings import (
+    load_app_settings, save_app_settings, normalize_app_settings,
+    DEFAULT_APP_SETTINGS_PATH,
+)
 from core.mission import Mission, RouteRunner, square_route  # noqa: F401 (ре-экспорт)
+from version import APP_TITLE, APP_VERSION
 
 
 class _EventRelay(QObject):
@@ -65,9 +75,13 @@ class _EventRelay(QObject):
 class MainWindow(QMainWindow):
     def __init__(self, config_path: Optional[str] = None):
         super().__init__()
-        self.setWindowTitle("SWARM · Наземная станция")
+        self.setWindowTitle(APP_TITLE)
         self.resize(1440, 900)
         self.setMinimumSize(1180, 720)
+
+        # пользовательские настройки приложения (config/app.yaml)
+        self.settings_path = DEFAULT_APP_SETTINGS_PATH
+        self.app_settings = load_app_settings(self.settings_path)
 
         self._closing = False
         self._busy: set[str] = set()
@@ -108,14 +122,19 @@ class MainWindow(QMainWindow):
         self._build_pages()
         self._wire_signals()
 
-        self.failsafe.start()
-        try:
-            self.logger.start()
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+        # классическая строка меню (Файл / Вид / Карта / Полёт / Справка)
+        self.menu_bar = build_menu_bar(self)
+        self.setMenuBar(self.menu_bar)
 
-        self.tabs.set_current(0)
-        self._on_tab_changed(0)
+        self.failsafe.start()
+        if self.app_settings.get("connection", {}).get("auto_record", True):
+            try:
+                self.logger.start()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+        # применяем настройки и открываем стартовую вкладку
+        self._apply_app_settings(initial=True)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -126,7 +145,12 @@ class MainWindow(QMainWindow):
             self.add_log("Конфигурация не загружена: " + self._cfg_error, "error")
             self.toast("Файл конфигурации некорректен — проверьте вкладку «Дроны»",
                        "error", title="Конфигурация")
-        self.ops_page.log("Станция готова. Нажмите «Подключить».", "info")
+        self.ops_page.log("Станция готова. Нажмите «Подключить». Справка — F1.", "info")
+
+        # автоподключение (настройка приложения)
+        if (self.app_settings.get("connection", {}).get("autoconnect", False)
+                and self.cfg.get("drones")):
+            QTimer.singleShot(350, lambda: self.ops_page._connect(force=False))
         try:
             self.logger.log_event("station_start", text="Станция запущена")
         except Exception:  # noqa: BLE001
@@ -237,6 +261,18 @@ class MainWindow(QMainWindow):
         self.clock.setObjectName("ClockLabel")
         lay.addWidget(self.clock)
 
+        self.btn_help = make_button(
+            "", icon="help", kind="icon",
+            tooltip="Справка: как пользоваться станцией (F1)")
+        self.btn_help.clicked.connect(self.open_help)
+        lay.addWidget(self.btn_help)
+
+        self.btn_settings = make_button(
+            "", icon="settings", kind="icon",
+            tooltip="Настройки приложения (Ctrl+,)")
+        self.btn_settings.clicked.connect(self.open_settings)
+        lay.addWidget(self.btn_settings)
+
         self.btn_estop = make_button("E-STOP", kind="estop")
         self.btn_estop.setToolTip(
             "Аварийный стоп: отмена активного сценария и действие "
@@ -311,6 +347,8 @@ class MainWindow(QMainWindow):
         self.map.droneClicked.connect(self._on_map_drone)
         self.map.pickCancelled.connect(self._cancel_pick)
         self.map.mouseMoved.connect(self._on_map_mouse_moved)
+        self.map.addPointRequested.connect(self.start_add_point)
+        self.map.contextRequested.connect(self._on_map_context_menu)
 
     def _on_map_mouse_moved(self, lat: float, lon: float):
         self.map.setToolTip(
@@ -321,6 +359,7 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index):
         idx = int(index)
+        self.map.set_hint_mode("mission" if idx == 1 else "default")
         if idx == 3:
             self._stack.setCurrentIndex(1)
             self.map_dock.hide()
@@ -368,6 +407,8 @@ class MainWindow(QMainWindow):
 
     def start_pick(self, hint: str, callback: Callable[[float, float], None]):
         """Pick-режим карты: один клик задаёт координаты, Esc отменяет."""
+        if self.tabs.current() == 3:
+            self.tabs.set_current(0)   # карта скрыта на «Потоке» — показать
         self._pick_cb = callback
         self.map.set_pick_mode(True, hint)
         self.map.setFocus()
@@ -389,6 +430,60 @@ class MainWindow(QMainWindow):
             return
         if self.tabs.current() == 1:
             self.mission_page.add_point_at(lat, lon)
+
+    # ---------- постановка точки на карте (из любой вкладки) ----------
+
+    def start_add_point(self):
+        """Включает режим постановки точки (кнопка на карте, меню, Ctrl+M)."""
+        if self._pick_cb is not None:
+            self._cancel_pick()
+            return
+        self.start_pick("Кликните по карте — новая точка; Esc — отмена",
+                        self._add_point_picked)
+
+    def _add_point_picked(self, lat: float, lon: float):
+        self.add_point_from_map(lat, lon)
+
+    def add_point_from_map(self, lat: float, lon: float):
+        """Добавляет точку в общее задание и открывает её в инспекторе."""
+        if self.tabs.current() != 1:
+            self.tabs.set_current(1)
+        wp = self.mission_page.add_point_at(float(lat), float(lon))
+        if wp is not None:
+            self.mission_page.select(wp.id)
+        return wp
+
+    def add_square_route(self):
+        self.tabs.set_current(1)
+        self.mission_page._add_square()
+
+    def pick_station_home(self):
+        self.tabs.set_current(2)
+        self.setup_page.select_entity("station", None)
+        self.setup_page._pick_station()
+
+    def _on_map_context_menu(self, global_pos, lat: float, lon: float):
+        """Контекстное меню карты (правая кнопка)."""
+        menu = QMenu(self)
+        act_point = menu.addAction("Поставить точку здесь")
+        act_point.triggered.connect(
+            lambda _c=False: self.add_point_from_map(lat, lon))
+        act_fit = menu.addAction("Центрировать на рое")
+        act_fit.triggered.connect(self.map.fit_to_drones)
+        act_copy = menu.addAction("Копировать координаты")
+        act_copy.triggered.connect(lambda _c=False: self._copy_coords(lat, lon))
+        menu.addSeparator()
+        act_cfg = menu.addAction("Настройки приложения…")
+        act_cfg.triggered.connect(lambda _c=False: self.open_settings())
+        menu.exec(global_pos)
+
+    def _copy_coords(self, lat: float, lon: float):
+        text = f"{float(lat):.6f}, {float(lon):.6f}"
+        try:
+            QApplication.clipboard().setText(text)
+            self.toast(text, "info", title="Координаты скопированы")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_map_waypoint(self, wp_id: str):
         if self.tabs.current() != 1:
@@ -503,6 +598,8 @@ class MainWindow(QMainWindow):
         self.ops_page.log(text, level)
 
     def toast(self, text: str, level: str = "info", title: Optional[str] = None):
+        if not self.app_settings.get("ui", {}).get("toasts", True):
+            return
         self.toasts.push(text, level, 6000, title)
         self.toasts.raise_()
 
@@ -667,6 +764,116 @@ class MainWindow(QMainWindow):
                     continue
         self.map.set_base_pins(pins)
 
+    # ================= настройки приложения / справка / файлы =================
+
+    def open_settings(self):
+        dlg = AppSettingsDialog(self, self.app_settings)
+        if dlg.exec() == QDialog.Accepted:
+            self.apply_app_settings(dlg.values())
+
+    def apply_app_settings(self, settings: dict, save: bool = True):
+        """Применяет настройки приложения и (по умолчанию) сохраняет в app.yaml."""
+        cfg = normalize_app_settings(settings)
+        if save:
+            try:
+                save_app_settings(cfg, self.settings_path)
+            except Exception as e:  # noqa: BLE001
+                self.add_log(f"Настройки не сохранены: {e}", "error")
+                self.toast(f"Не удалось сохранить настройки: {e}", "error",
+                           title="Настройки")
+            else:
+                self.add_log("Настройки приложения сохранены", "ok")
+        self.app_settings = cfg
+        self._apply_app_settings(initial=False)
+        if save:
+            self.toast("Настройки применены", "ok", title="Настройки приложения")
+
+    def _apply_app_settings(self, initial: bool = False):
+        ui = self.app_settings.get("ui", {})
+        mp = self.app_settings.get("map", {})
+        self.map.set_show_legend(bool(mp.get("show_legend", True)))
+        self.map.set_show_trails(bool(mp.get("show_trails", True)))
+        self.map.set_auto_fit(bool(mp.get("auto_fit", True)))
+        self.map.set_show_hints(bool(ui.get("show_hints", True)))
+        if initial:
+            tab = str(ui.get("start_tab", "map"))
+            idx = {"map": 0, "mission": 1, "drone": 2, "flow": 3}.get(tab, 0)
+            self.tabs.set_current(idx)
+            self._on_tab_changed(idx)
+        else:
+            try:
+                self.refresh(force_map=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def toggle_show_legend(self):
+        cfg = normalize_app_settings(self.app_settings)
+        cfg["map"]["show_legend"] = not self.map.show_legend
+        self.apply_app_settings(cfg)
+
+    def toggle_show_trails(self):
+        cfg = normalize_app_settings(self.app_settings)
+        cfg["map"]["show_trails"] = not self.map.is_show_trails()
+        self.apply_app_settings(cfg)
+
+    def toggle_show_hints(self):
+        cfg = normalize_app_settings(self.app_settings)
+        cfg["ui"]["show_hints"] = not self.map.show_hints
+        self.apply_app_settings(cfg)
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def set_map_provider(self, name: str):
+        if name not in TILE_PROVIDERS:
+            return
+        self.cfg.setdefault("station", {})["tile_provider"] = name
+        self.map.set_provider(name)
+        try:
+            self.setup_page.sync_provider(name)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            save_config(self.config_path, self.cfg)
+        except Exception as e:  # noqa: BLE001
+            self.add_log(f"Провайдер карты не сохранён: {e}", "error")
+        self.add_log(f"Провайдер карты: {name}", "info")
+
+    # ---------- справка ----------
+
+    def open_help(self):
+        help_dialog.show_quick_start(self)
+
+    def open_shortcuts(self):
+        help_dialog.show_shortcuts(self)
+
+    def open_about(self):
+        help_dialog.show_about(self)
+
+    def open_logs(self):
+        return logs_dialog.show_logs(self, ROOT / "logs")
+
+    # ---------- файлы миссии / потока (пункты меню «Файл») ----------
+
+    def open_mission(self):
+        self.tabs.set_current(1)
+        self.mission_page._open_dialog()
+
+    def save_mission(self):
+        self.tabs.set_current(1)
+        self.mission_page._save_dialog()
+
+    def open_flow(self):
+        self.tabs.set_current(3)
+        self.flow_page._open_dialog()
+
+    def save_flow(self):
+        self.tabs.set_current(3)
+        self.flow_page._save_dialog()
+
     # ================= dock на карте =================
 
     def _dock_connect(self):
@@ -732,10 +939,29 @@ class MainWindow(QMainWindow):
 
     # ================= закрытие =================
 
+    def _has_active_scenario(self) -> bool:
+        try:
+            if self.arbiter.active:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        active = self.active
+        if active is not None and bool(getattr(active, "running", True)):
+            return True
+        return False
+
     def closeEvent(self, event):
         if self._closing:
             super().closeEvent(event)
             return
+        if (self.app_settings.get("ui", {}).get("confirm_exit", True)
+                and self._has_active_scenario()):
+            if not dialogs.confirm(
+                    self, "Выход из станции",
+                    "Сейчас выполняется сценарий. Выйти и остановить его?",
+                    ok_text="Выйти", cancel_text="Остаться", danger=True):
+                event.ignore()
+                return
         self._closing = True
         try:
             self.timer.stop()

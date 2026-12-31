@@ -673,6 +673,29 @@ QProgressBar::chunk {{
     background: {a};
     border-radius: 2px;
 }}
+QMenuBar {{
+    background: {BG_1};
+    border-bottom: 1px solid {BORDER};
+    padding: 2px 8px;
+    min-height: 24px;
+    font-size: 12px;
+}}
+QMenuBar::item {{
+    background: transparent;
+    color: {t2};
+    padding: 4px 10px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QMenuBar::item:selected {{
+    background: {BG_3};
+    color: {t1};
+}}
+QMenuBar::item:pressed {{
+    background: {BG_4};
+    color: {t1};
+}}
 QMenu {{
     background: {BG_2};
     border: 1px solid {BORDER_STRONG};
@@ -687,6 +710,13 @@ QMenu::item {{
 QMenu::item:selected {{
     background: {BG_4};
     color: {t1};
+}}
+QMenu::item:disabled {{
+    color: {TEXT_4};
+}}
+QMenu::item:selected:disabled {{
+    background: transparent;
+    color: {TEXT_4};
 }}
 QMenu::separator {{
     height: 1px;

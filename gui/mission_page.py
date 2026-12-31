@@ -51,6 +51,7 @@ from core.mav_mission import (
     upload_mission, download_mission, verify_mission, waypoints_for_drone,
     MavMissionError,
 )
+from core.task_allocator import TaskAllocator
 
 MISSIONS_DIR = ROOT / "missions"
 
@@ -279,10 +280,18 @@ class MissionPage:
     # ================= правая панель =================
 
     def _build_right(self) -> QWidget:
+        outer = QWidget()
+        outer.setObjectName("Transparent")
+        olay = QVBoxLayout(outer)
+        olay.setContentsMargins(0, 0, 0, 0)
+        olay.setSpacing(0)
+        scroll, _content, cl = _scroll_content()
+        olay.addWidget(scroll)
+
         w = QWidget()
         w.setObjectName("Transparent")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(12, 12, 10, 12)
+        lay.setContentsMargins(12, 12, 6, 12)
         lay.setSpacing(8)
 
         self.insp_head = SectionHeader("Инспектор", "точка не выбрана")
@@ -318,12 +327,18 @@ class MissionPage:
         self.spin_lon = make_spin(30.0, -180.0, 180.0, 0.0001, 6)
         self.spin_alt = make_spin(10.0, 0.0, 500.0, 1.0, 0, " м")
         self.spin_param = make_spin(0.0, 0.0, 3600.0, 1.0, 0, " с")
-        for sp in (self.spin_lat, self.spin_lon, self.spin_alt, self.spin_param):
+        self.spin_priority = make_spin(1.0, 1.0, 10.0, 1.0, 0)
+        self.spin_priority.setToolTip(
+            "Приоритет точки для «Распределить по дронам»: более приоритетные "
+            "точки назначаются первыми и получают ближайшего дрона с запасом заряда")
+        for sp in (self.spin_lat, self.spin_lon, self.spin_alt, self.spin_param,
+                   self.spin_priority):
             sp.valueChanged.connect(lambda _v: self._commit_inspector())
         g.addWidget(Field("Широта, °", self.spin_lat), 0, 0)
         g.addWidget(Field("Долгота, °", self.spin_lon), 0, 1)
         g.addWidget(Field("Высота, м", self.spin_alt), 1, 0)
         g.addWidget(Field("Время зависания, с", self.spin_param), 1, 1)
+        g.addWidget(Field("Приоритет (1–10)", self.spin_priority), 2, 0)
         g.setColumnStretch(0, 1)
         g.setColumnStretch(1, 1)
         self.insp.add_layout(g)
@@ -435,7 +450,9 @@ class MissionPage:
 
         lay.addWidget(ec)
         lay.addStretch(1)
-        return w
+        cl.addWidget(w)
+        cl.addStretch(1)
+        return outer
 
     def _target_wrap(self) -> QWidget:
         holder = QWidget()
@@ -521,8 +538,10 @@ class MissionPage:
             self.spin_lon.setValue(wp.lon)
             self.spin_alt.setValue(wp.alt)
             self.spin_param.setValue(wp.param)
+            self.spin_priority.setValue(float(getattr(wp, "priority", 1.0) or 1.0))
             self.spin_alt.setEnabled(bool(meta.get("uses_alt", True)))
             self.spin_param.setEnabled(meta.get("param") is not None)
+            self.spin_priority.setEnabled(wp.type == "WAYPOINT")
         finally:
             self._updating_inspector = False
         self._fill_chips(wp)
@@ -584,6 +603,7 @@ class MissionPage:
         wp.lon = round(float(self.spin_lon.value()), 6)
         wp.alt = float(self.spin_alt.value())
         wp.param = float(self.spin_param.value())
+        wp.priority = max(1.0, float(self.spin_priority.value()))
         self.update_row(wp.id)
         self.update_summary()
         self.sync_map()
@@ -609,6 +629,7 @@ class MissionPage:
             self.win.logger.log_event("mission_add", text=wp.name)
         except Exception:  # noqa: BLE001
             pass
+        return wp
 
     def _add_square(self):
         sel = self._selected_wp()
@@ -662,29 +683,19 @@ class MissionPage:
         if not pts:
             win.toast("В задании нет точек маршрута (WAYPOINT)", "warn", title="Распределение")
             return
-        states = win.swarm.all_states()
-        st = win.cfg.get("station", {})
-        try:
-            cur_lat = float(st.get("home_lat", 50.0))
-            cur_lon = float(st.get("home_lon", 30.0))
-        except (TypeError, ValueError):
-            cur_lat, cur_lon = 50.0, 30.0
+        # Аллокатор: позиция + заряд батареи + приоритет точки.
+        targets = [(float(w.lat), float(w.lon),
+                    float(getattr(w, "priority", 1.0) or 1.0)) for w in pts]
+        by_obj = {id(t): w for t, w in zip(targets, pts)}
+        assignments = TaskAllocator(win.swarm).assign(targets, strategy="balanced")
         load = {n: 0 for n in names}
-        for w in pts:
-            best, best_score = None, None
-            for n in names:
-                d = haversine_m(cur_lat, cur_lon, w.lat, w.lon)
-                bat = states.get(n, {}).get("battery_remaining", -1)
-                try:
-                    bat_f = float(bat)
-                except (TypeError, ValueError):
-                    bat_f = -1.0
-                score = load[n] + d / 4000.0 - (bat_f / 100.0) * 0.4
-                if best is None or score < best_score:
-                    best, best_score = n, score
-            w.drones = [best]
-            load[best] += 1
-            cur_lat, cur_lon = w.lat, w.lon
+        for n, ts in assignments.items():
+            for t in ts:
+                w = by_obj.get(id(t))
+                if w is None:
+                    continue
+                w.drones = [n]
+                load[n] = load.get(n, 0) + 1
         for w in pts:
             self.update_row(w.id)
         if self.selected_id in self._rows:

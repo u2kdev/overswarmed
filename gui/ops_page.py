@@ -21,8 +21,8 @@ from PySide6.QtWidgets import (
 from gui import theme as T
 from gui.panels import Card
 from gui.widgets import (
-    clear_layout, make_spin, make_combo, make_button, SectionHeader, StatusPill,
-    Metric, DroneCard, AttitudeIndicator, BatteryBar,
+    clear_layout, make_spin, make_combo, make_button, SectionHeader, SectionLabel,
+    StatusPill, Metric, DroneCard, AttitudeIndicator, BatteryBar, SelectChip, FlowLayout,
 )
 from core.behaviors import (
     Orbit, Scatter, Patrol, Column, Boids, Coverage, Perimeter, BehaviorRunner,
@@ -65,6 +65,8 @@ class OpsPage:
         self.cards: dict[str, DroneCard] = {}
         self._card_order: list[str] = []
         self._sync_alt = False
+        self._beh_selected: set[str] = set()
+        self._beh_chip_names: list[str] = []
 
         defaults = win.cfg.get("defaults", {})
         self.left = self._build_left(defaults)
@@ -86,13 +88,18 @@ class OpsPage:
         self.cards_box = QVBoxLayout()
         self.cards_box.setSpacing(8)
         cl.addLayout(self.cards_box)
-        self.empty_lbl = QLabel(
-            "Дроны не настроены.\nДобавьте их на вкладке «Дроны» и нажмите «Подключить».")
+        self.empty_lbl = QLabel("")
+        self.empty_lbl.setTextFormat(Qt.RichText)
         self.empty_lbl.setWordWrap(True)
         self.empty_lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.empty_lbl.setStyleSheet(
-            f"color: {T.TEXT_3}; font-size: 11px; background: transparent; padding: 4px 2px;")
+            f"color: {T.TEXT_2}; font-size: 11px; background: transparent; padding: 2px;")
         cl.addWidget(self.empty_lbl)
+        self.btn_help = make_button(
+            "Как пользоваться", icon="help", kind="ghost", small=True,
+            tooltip="Краткое руководство и горячие клавиши (F1)")
+        self.btn_help.clicked.connect(lambda: self.win.open_help())
+        cl.addWidget(self.btn_help, 0, Qt.AlignLeft)
         cl.addStretch(1)
         lay.addWidget(scroll, 1)
 
@@ -292,9 +299,30 @@ class OpsPage:
             pg.addWidget(lbl, 0, col_i)
             pg.addWidget(sp, 1, col_i)
             pg.setColumnStretch(col_i, 1)
+        self.spin_alt_step = make_spin(
+            float(defaults.get("alt_step_m", 0.0) or 0.0), 0.0, 20.0, 0.5, 1, " м", 74)
+        self.spin_alt_step.setToolTip(
+            "Эшелонирование по высоте для формации: каждый следующий ведомый выше "
+            "на шаг (0 — без эшелона)")
+        lbl_step = QLabel("ШАГ ЭШЕЛОНА")
+        lbl_step.setObjectName("SectionLabel")
+        pg.addWidget(lbl_step, 2, 0)
+        pg.addWidget(self.spin_alt_step, 3, 0)
         bc.add_layout(pg)
         self.spin_alt.valueChanged.connect(self._on_alt_changed)
         self.spin_beh_alt.valueChanged.connect(self._on_beh_alt_changed)
+
+        lbl_drones = QLabel("ДРОНЫ")
+        lbl_drones.setObjectName("SectionLabel")
+        bc.add(lbl_drones)
+        self.beh_chips_holder = QWidget()
+        self.beh_chips_holder.setObjectName("Transparent")
+        self.beh_chips_flow = FlowLayout(self.beh_chips_holder, spacing=5)
+        bc.add(self.beh_chips_holder)
+        self.beh_chips_hint = QLabel("Пусто — все подключённые дроны")
+        self.beh_chips_hint.setStyleSheet(
+            f"color: {T.TEXT_3}; font-size: 10px; background: transparent;")
+        bc.add(self.beh_chips_hint)
 
         rb = QHBoxLayout()
         rb.setSpacing(6)
@@ -353,10 +381,33 @@ class OpsPage:
 
     # ================= обновление =================
 
+    def _rebuild_beh_chips(self, names: list[str]):
+        clear_layout(self.beh_chips_flow)
+        self._beh_chip_names = list(names)
+        # убрать имена, которых больше нет в конфиге
+        self._beh_selected &= set(names)
+        for n in names:
+            chip = SelectChip(n, n, accent=True)
+            chip.setChecked(n in self._beh_selected)
+            chip.toggled.connect(
+                lambda checked, name=n: self._on_beh_chip(name, checked))
+            self.beh_chips_flow.addWidget(chip)
+
+    def _on_beh_chip(self, name: str, checked: bool):
+        if checked:
+            self._beh_selected.add(name)
+        else:
+            self._beh_selected.discard(name)
+        self.beh_chips_hint.setText(
+            "Выбрано: " + ", ".join(sorted(self._beh_selected))
+            if self._beh_selected else "Пусто — все подключённые дроны")
+
     def refresh(self, states: dict, leader: Optional[str]):
         names = list(states.keys())
         if names != self._card_order:
             self._rebuild_cards(names)
+        if names != self._beh_chip_names:
+            self._rebuild_beh_chips(names)
         for name in names:
             card = self.cards[name]
             s = states[name]
@@ -371,7 +422,7 @@ class OpsPage:
                 if s.get("connected") and isinstance(s.get("battery_remaining"), (int, float))
                 and s.get("battery_remaining", -1) >= 0]
         self.fleet_head.set_hint(f"{conn}/{total} онлайн" if total else "нет дронов")
-        self.empty_lbl.setVisible(total == 0)
+        self._update_empty_state(total, conn)
         self.m_armed.set_value(str(armed), T.OK if armed else T.TEXT_1)
         if bats:
             avg = sum(bats) / len(bats)
@@ -492,6 +543,45 @@ class OpsPage:
             self.beh_status.setStyleSheet(f"color: {T.TEXT_3}; font-size: 11px; background: transparent;")
         self.btn_beh_start.setEnabled(not (active is not None and running))
         self.btn_beh_stop.setEnabled(active is not None and running)
+
+    def _hints_enabled(self) -> bool:
+        try:
+            return bool(self.win.app_settings.get("ui", {}).get("show_hints", True))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _update_empty_state(self, total: int, conn: int):
+        """Обучающая подсказка, когда рой пуст или не на связи."""
+        show = conn == 0
+        self.empty_lbl.setVisible(show)
+        self.btn_help.setVisible(show and self._hints_enabled())
+        if not show:
+            return
+        if not self._hints_enabled():
+            self.empty_lbl.setText(
+                "Дроны не настроены — добавьте их на вкладке «Дроны»." if total == 0
+                else "Нет связи с дронами — нажмите «Подключить».")
+            return
+        head = f"color:{T.TEXT_1}; font-size:12px; font-weight:600;"
+        body = f"color:{T.TEXT_3}; font-size:11px;"
+        if total == 0:
+            self.empty_lbl.setText(
+                f"<div style='{head}'>С чего начать</div>"
+                f"<div style='{body}'>"
+                "1. Вкладка «Дроны» — проверьте подключения дронов.<br>"
+                "2. Нажмите «Подключить» — дроны появятся на карте.<br>"
+                "3. Выберите дрон на карте или в списке слева.<br>"
+                "4. Кнопка «Поставить точку» на карте (или ПКМ по карте) — метка на маршруте."
+                "</div>")
+        else:
+            self.empty_lbl.setText(
+                f"<div style='{head}'>Дроны не на связи</div>"
+                f"<div style='{body}'>"
+                "Нажмите «Подключить». Для симулятора запустите в терминале:<br>"
+                "<span style='font-family:\"JetBrains Mono\";'>"
+                "python simulator/fake_drone.py -n 3</span><br>"
+                "Переподключение идёт в фоне (пауза 1 → 2 → 4 → 8 с)."
+                "</div>")
 
     def _rebuild_cards(self, names: list[str]):
         clear_layout(self.cards_box)
@@ -638,18 +728,24 @@ class OpsPage:
         if win.active is not None:
             self.stop_behavior(silent=True)
             # повторно проверяем, что старый сценарий точно остановлен
-        names = [l.name for l in win.swarm.connected_drones()]
+        selected = [l.name for l in win.swarm.connected_drones()
+                    if l.name in self._beh_selected]
+        names = selected or [l.name for l in win.swarm.connected_drones()]
         if not names:
             self.log("Нет подключённых дронов", "warn")
             win.toast("Нет подключённых дронов — нажмите «Подключить»", "warn", title="Поведение")
             return
         leader = win.swarm.active_leader or names[0]
+        if leader not in names:
+            leader = names[0]
         alt = float(self.spin_beh_alt.value())
         radius = float(self.spin_beh_radius.value())
         speed = float(self.spin_beh_speed.value())
+        alt_step = float(self.spin_alt_step.value())
         defaults = win.swarm.defaults_cfg()
         spacing = float(defaults.get("spacing_m", 3.0) or 3.0)
         formation = str(defaults.get("formation", "wedge") or "wedge")
+        subset = selected or None
 
         states = win.swarm.all_states()
         gps = [s for s in states.values() if s.get("connected") and s.get("gps_fix_type", 0) >= 3]
@@ -667,37 +763,39 @@ class OpsPage:
                     choice.split(":")[1].strip(), "wedge")
                 win.arbiter.abort(reason="manual", wait=0.25)
                 runner = SwarmController(win.swarm, leader, formation=form,
-                                         spacing_m=spacing, cruise_alt=alt)
+                                         spacing_m=spacing, cruise_alt=alt,
+                                         alt_step_m=alt_step,
+                                         drone_names=subset)
             elif choice == "Орбита":
                 beh = Orbit(radius_m=radius, omega=max(0.15, speed / max(radius, 1.0)))
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             elif choice == "Рассеивание":
                 beh = Scatter(max_radius_m=max(radius * 1.8, 6.0), speed=speed)
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             elif choice == "Патруль (клин)":
                 beh = Patrol(route, leader_name=leader, speed=speed,
                              formation=formation, spacing_m=spacing)
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             elif choice == "Колонна (follow-me)":
                 beh = Column(route, leader_name=leader, spacing_m=spacing, speed=speed)
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             elif choice == "Стаи (boids)":
                 beh = Boids()
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             elif choice == "Покрытие территории":
                 side = max(radius * 5.0, 20.0)
                 beh = Coverage(width_m=side, height_m=side)
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             elif choice == "Периметр (квадрат)":
                 beh = Perimeter(route, speed=speed)
                 runner = BehaviorRunner(win.swarm, beh, cruise_alt=alt, arbiter=win.arbiter,
-                                        on_event=self._on_behavior_event)
+                                        on_event=self._on_behavior_event, drone_names=subset)
             else:
                 self.log(f"Неизвестное поведение: {choice}", "warn")
                 return

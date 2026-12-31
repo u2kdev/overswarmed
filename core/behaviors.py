@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import time
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from formations import apply_formation
 
@@ -113,12 +113,19 @@ class Behavior:
     def bind(self, swarm):
         self.swarm = swarm
 
-    def start(self):
-        """Фиксирует центр (центроид текущих позиций) и отсчёт времени."""
+    def start(self, names=None):
+        """Фиксирует центр (центроид текущих позиций) и отсчёт времени.
+
+        names — необязательный список имён дронов, участвующих в поведении
+        (например, выбранных в узле «Флот» потока); None = все подключённые.
+        """
         self._t0 = time.time()
         pts = []
         if self.swarm:
+            allowed = set(names) if names is not None else None
             for l in self.swarm.connected_drones():
+                if allowed is not None and l.name not in allowed:
+                    continue
                 s = l.state.snapshot()
                 if s["gps_fix_type"] >= 3:
                     pts.append((s["lat"], s["lon"]))
@@ -377,8 +384,8 @@ class Perimeter(Behavior):
         self.speed = speed
         self._geom: Optional[_PathGeom] = None
 
-    def start(self):
-        super().start()
+    def start(self, names=None):
+        super().start(names=names)
         self._geom = _PathGeom(self.vertices, loop=True)
 
     def compute(self, states, t):
@@ -414,7 +421,8 @@ class BehaviorRunner:
     def __init__(self, swarm, behavior: Behavior,
                  cruise_alt: float = 10.0, control_hz: float = 2.0,
                  arbiter=_UNSET, auto_takeoff: bool = True,
-                 on_event: Optional[Callable[[str, dict], None]] = None):
+                 on_event: Optional[Callable[[str, dict], None]] = None,
+                 drone_names: Optional[Iterable[str]] = None):
         self.swarm = swarm
         self.behavior = behavior
         self.cruise_alt = cruise_alt
@@ -423,6 +431,9 @@ class BehaviorRunner:
                         else arbiter)
         self.auto_takeoff = auto_takeoff
         self.on_event = on_event
+        # Ограничение поведения подмножеством дронов (например, из узла
+        # «Флот» потока). None = все подключённые дроны.
+        self.drone_names = (list(drone_names) if drone_names is not None else None)
         self._running = False
         self._claimed = False
         self._thread: Optional[threading.Thread] = None
@@ -459,7 +470,7 @@ class BehaviorRunner:
             self.arbiter.claim("behavior", self)
             self._claimed = True
         self.behavior.bind(self.swarm)
-        self.behavior.start()
+        self.behavior.start(names=self.drone_names)
         self.cycles = 0
         self._thread = threading.Thread(target=self._loop, daemon=True,
                                         name=f"behavior-{self.behavior.name}")
@@ -475,11 +486,17 @@ class BehaviorRunner:
             self.arbiter.release(self)
         self._claimed = False
         if hold:
-            for link in self.swarm.connected_drones():
+            for link in self._active_links().values():
                 try:
                     link.set_mode("LOITER")
                 except Exception:  # noqa: BLE001
                     pass
+
+    def _active_links(self) -> dict:
+        """Подключённые дроны, участвующие в поведении (с учётом drone_names)."""
+        allowed = set(self.drone_names) if self.drone_names is not None else None
+        return {l.name: l for l in self.swarm.connected_drones()
+                if allowed is None or l.name in allowed}
 
     def _ensure_airborne(self, links: dict):
         alt = float(self.cruise_alt)
@@ -513,13 +530,13 @@ class BehaviorRunner:
         dt = 1.0 / self.control_hz
         try:
             if self.auto_takeoff:
-                links = {l.name: l for l in self.swarm.connected_drones()}
+                links = self._active_links()
                 if links:
                     self._ensure_airborne(links)
             while not self._cancelled():
                 try:
                     states = {l.name: l.state.snapshot()
-                              for l in self.swarm.connected_drones()}
+                              for l in self._active_links().values()}
                     t = self.behavior.elapsed()
                     targets = self.behavior.compute(states, t)
                     for name, (lat, lon) in targets.items():

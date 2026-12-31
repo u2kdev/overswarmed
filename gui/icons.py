@@ -471,6 +471,18 @@ def _draw_icon(p: QPainter, name: str, color: QColor):
         p.drawArc(QRectF(1.8, 8.4, 20.4, 20.4), 45 * 16, 90 * 16)
         return
 
+    if name == "help":
+        _stroke(p, color)
+        p.drawEllipse(QPointF(12, 12), 9.0, 9.0)
+        path = QPainterPath()
+        path.moveTo(9.1, 9.5)
+        path.cubicTo(9.3, 6.3, 14.9, 6.2, 14.9, 9.5)
+        path.cubicTo(14.9, 11.4, 12.0, 11.6, 12.0, 13.9)
+        p.drawPath(path)
+        _fill(p, color)
+        p.drawEllipse(QPointF(12, 17.1), 1.05, 1.05)
+        return
+
     # fallback: точка
     _fill(p, color)
     p.drawEllipse(QPointF(12, 12), 3, 3)

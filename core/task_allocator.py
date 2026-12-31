@@ -2,7 +2,13 @@
 task_allocator.py — распределение целей (точек) по дронам + исполнение миссии.
 
 TaskAllocator жадно раздаёт цели дронам так, чтобы минимизировать суммарный
-путь (каждая цель - дрону, которому от его последней точки ближе всего).
+путь. Стоимость «дрон → цель» учитывает:
+  • расстояние от последней точки дрона (позиция или предыдущая цель);
+  • заряд батареи: чем ниже заряд, тем дороже отправлять дрона далеко
+    (вес батареи `battery_weight`, 0 — чистый учёт расстояния);
+  • низкий заряд (< `low_battery_pct`) — штраф ×2, если есть дрон с запасом;
+  • приоритет цели (третий элемент кортежа `(lat, lon, priority)`):
+    более приоритетные цели распределяются первыми и получают лучшего дрона.
 
 MissionRunner заставляет каждый дрон последовательно облететь свои цели:
 goto(цель) -> ждём прибытия (<= arrival_radius_m) или таймаут -> следующая.
@@ -13,7 +19,7 @@ from __future__ import annotations
 import math
 import time
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 M_PER_DEG = 111_320.0
 
@@ -24,50 +30,107 @@ def _dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return math.hypot(dlat, dlon)
 
 
+def _target_latlon(t) -> Tuple[float, float]:
+    """Цель: (lat, lon) или (lat, lon, priority)."""
+    return float(t[0]), float(t[1])
+
+
+def _target_priority(t) -> float:
+    if len(t) >= 3:
+        try:
+            return max(0.0, float(t[2]))
+        except (TypeError, ValueError):
+            return 1.0
+    return 1.0
+
+
 class TaskAllocator:
     """Распределяет список целей по подключённым дронам."""
 
-    def __init__(self, swarm):
+    def __init__(self, swarm, battery_weight: float = 1.0,
+                 low_battery_pct: float = 20.0):
         self.swarm = swarm
+        self.battery_weight = max(0.0, float(battery_weight))
+        self.low_battery_pct = float(low_battery_pct)
+
+    def _drone_info(self) -> Dict[str, dict]:
+        """{имя: {lat, lon, battery}} для подключённых дронов с GPS-fix."""
+        info: Dict[str, dict] = {}
+        for link in self.swarm.connected_drones():
+            s = link.state.snapshot()
+            if s.get("gps_fix_type", 0) < 3:
+                continue
+            bat = s.get("battery_remaining", -1)
+            try:
+                bat = float(bat)
+            except (TypeError, ValueError):
+                bat = -1.0
+            if bat < 0:
+                bat = 100.0          # заряд неизвестен — штрафа нет
+            info[link.name] = {"lat": float(s["lat"]), "lon": float(s["lon"]),
+                               "battery": max(0.0, min(100.0, bat))}
+        return info
 
     def _positions(self) -> Dict[str, Tuple[float, float]]:
-        pos = {}
-        for l in self.swarm.connected_drones():
-            s = l.state.snapshot()
-            if s["gps_fix_type"] >= 3:
-                pos[l.name] = (s["lat"], s["lon"])
-        return pos
+        return {n: (d["lat"], d["lon"]) for n, d in self._drone_info().items()}
 
-    def assign(self, targets: List[Tuple[float, float]],
+    def _score(self, dist_m: float, battery: float, any_good: bool) -> float:
+        """Стоимость поручения цели дрону с учётом заряда."""
+        factor = 1.0 + self.battery_weight * (1.0 - battery / 100.0)
+        if any_good and battery < self.low_battery_pct:
+            factor *= 2.0
+        return dist_m * factor
+
+    def assign(self, targets: Sequence,
                strategy: str = "balanced") -> Dict[str, List[Tuple[float, float]]]:
         """
         Возвращает {drone_name: [цели в порядке облёта]}.
 
+        Цель — `(lat, lon)` или `(lat, lon, priority)`. В результат попадают
+        исходные кортежи целей.
+
         strategy:
-          "balanced" - жадно, каждая цель ближайшему дрону от его последней точки
+          "balanced" - жадно, каждая цель (в порядке приоритета) — дрону
+                       с минимальной стоимостью от его последней цели
                        (балансирует нагрузку и минимизирует суммарный путь);
-          "nearest"  - каждая цель географически ближайшему дрону (цель может
-                       "дублировать" область, если целей меньше чем дронов).
+          "nearest"  - каждая цель — географически ближайшему дрону
+                       (цель может "дублировать" область, если целей меньше
+                       чем дронов).
         """
-        pos = self._positions()
-        drones = sorted(pos.keys())
-        result = {d: [] for d in pos}
+        info = self._drone_info()
+        drones = sorted(info.keys())
+        result: Dict[str, List[Tuple[float, float]]] = {d: [] for d in info}
+        targets = list(targets or [])
         if not drones or not targets:
             return result
 
+        any_good = any(info[d]["battery"] >= self.low_battery_pct for d in drones)
+        # приоритетные цели — первыми (устойчивая сортировка)
+        ordered = [t for _i, t in sorted(
+            enumerate(targets), key=lambda it: (-_target_priority(it[1]), it[0]))]
+
         if strategy == "nearest":
-            # каждая цель - ближайшему дрону к ней (от текущего положения)
-            for t in targets:
-                best = min(drones, key=lambda d: _dist_m(pos[d][0], pos[d][1], t[0], t[1]))
+            for t in ordered:
+                lat, lon = _target_latlon(t)
+                best = min(
+                    drones,
+                    key=lambda d: self._score(
+                        _dist_m(info[d]["lat"], info[d]["lon"], lat, lon),
+                        info[d]["battery"], any_good))
                 result[best].append(t)
             return result
 
-        # "balanced": жадный обход, учитываем накопленную точку дрона
-        last = {d: pos[d] for d in drones}
-        for t in targets:
-            best = min(drones, key=lambda d: _dist_m(last[d][0], last[d][1], t[0], t[1]))
+        # "balanced": жадный обход, учитываем последнюю точку дрона
+        last = {d: (info[d]["lat"], info[d]["lon"]) for d in drones}
+        for t in ordered:
+            lat, lon = _target_latlon(t)
+            best = min(
+                drones,
+                key=lambda d: self._score(
+                    _dist_m(last[d][0], last[d][1], lat, lon),
+                    info[d]["battery"], any_good))
             result[best].append(t)
-            last[best] = t
+            last[best] = (lat, lon)
         return result
 
 
@@ -109,7 +172,8 @@ class MissionRunner:
         link = self.swarm.get(drone)
         if link is None:
             return
-        for i, (lat, lon) in enumerate(targets):
+        for i, t in enumerate(targets):
+            lat, lon = _target_latlon(t)
             if not self._running:
                 return
             link.goto(lat, lon, self.cruise_alt, wait_ack=False)
